@@ -13,7 +13,7 @@
 // ---------------------------------------------------------------------------
 // Configuration bits
 // ---------------------------------------------------------------------------
-#pragma config FOSC   = INTIO67        //High-speed crystal/resonator
+#pragma config FOSC   = HSMP         //High-speed crystal/resonator
 #pragma config WDTEN  = OFF
 #pragma config LVP    = OFF
 #pragma config MCLRE  = EXTMCLR   //tie MCLR high (10 k to Vdd) in Proteus
@@ -66,6 +66,9 @@ volatile uint8_t  g_uart_rx_flag    = 0;    // set on 'T'/'t' reception
 // Per-actuator dwell lock (seconds remaining)
 volatile uint16_t g_pump_dwell      = 0;
 volatile uint16_t g_light_dwell     = 0;
+
+volatile uint16_t g_temp = 0;
+volatile uint8_t g_uart_cmd = 0;
 
 // ---------------------------------------------------------------------------
 // LCD ? HD44780 4-bit
@@ -128,12 +131,12 @@ static void lcd_puts(const char *s){
         lcd_char(*s++);
 }
 
-static void lcd_update(uint16_t moist, uint16_t lux, GreenState_t st){
+static void lcd_update(uint16_t moist, uint16_t lux, uint16_t temp_c, GreenState_t st){
     static const char *const sname[] = {"IDLE    ","WATERING","LIGHTING","DUAL    "};
     char buf[17];
 
     lcd_goto(0, 0);
-    snprintf(buf, sizeof(buf), "M:%-4u L:%-4u  ", moist, lux);
+    snprintf(buf, sizeof(buf), "M:%-3u L:%-3u T:%-2u", moist, lux, temp_c);
     lcd_puts(buf);
 
     lcd_goto(1, 0);
@@ -146,17 +149,20 @@ static void lcd_update(uint16_t moist, uint16_t lux, GreenState_t st){
 //   BRGH=1, BRG16=0  ?  SPBRG = Fosc/(16×baud)?1 = 25  (0.16 % error)
 // ---------------------------------------------------------------------------
 static void uart_init(void){
-    TRISCbits.TRISC6 = 0;   // TX output
-    TRISCbits.TRISC7 = 1;   // RX input
+    TRISCbits.TRISC6 = 0;      // TX output
+    TRISCbits.TRISC7 = 1;      // RX input
 
-    TXSTA1bits.BRGH    = 1;
-    BAUDCON1bits.BRG16 = 0;
-    SPBRG1 = 25;             // 9615 baud actual, 0.16 % error
+    TXSTA1bits.SYNC  = 0;      // asynchronous
+    TXSTA1bits.BRGH  = 1;      // high speed
+    TXSTA1bits.TXEN  = 1;      // enable TX
 
-    RCSTA1bits.SPEN  = 1;
-    TXSTA1bits.TXEN  = 1;
-    RCSTA1bits.CREN  = 1;
-    PIE1bits.RC1IE   = 1;    // enable RX interrupt
+    BAUDCON1bits.BRG16 = 0;    // 8-bit BRG
+    SPBRG1 = 25;               // 9615 baud @ 4 MHz
+
+    RCSTA1bits.SPEN  = 1;      // enable serial port (must come after SPBRG)
+    RCSTA1bits.CREN  = 1;      // enable RX
+
+    PIE1bits.RC1IE   = 1;      // RX interrupt
 }
 
 static void uart_putc(char c){
@@ -174,8 +180,8 @@ static void uart_puts(const char *s){
 //   At 4 MHz: TAD = 1/(4 000 000/32) = 8 µs  ?
 // ---------------------------------------------------------------------------
 static void adc_init(void){
-    TRISA  |= 0x03;           // RA0, RA1 as inputs
-    ANSELA |= 0x03;           // select analog mode
+    TRISA  |= 0x07;   // RA0, RA1, RA2 inputs
+    ANSELA |= 0x07;   // RA0, RA1, RA2 analog
 
     ADCON1 = 0x00;            // Vref+ = Vdd, Vref- = Vss
     // ADCON2: right-justify(1), 12 TAD(101), Fosc/32(010) = 0b10101010
@@ -283,8 +289,7 @@ static GreenState_t sm_update(GreenState_t cur, uint16_t moist, uint16_t lux){
 // ---------------------------------------------------------------------------
 // ISR (single priority)
 // ---------------------------------------------------------------------------
-void __interrupt() ISR(void)
-{
+void __interrupt() ISR(void){
     // ---- ADC conversion complete ----
     if (PIR1bits.ADIF && PIE1bits.ADIE) {
         PIR1bits.ADIF = 0;
@@ -293,12 +298,16 @@ void __interrupt() ISR(void)
         if (g_adc_ch == 0) {
             g_moisture = val;
             g_adc_ch   = 1;
-            adc_start(1);           // immediately chain to channel 1
+            adc_start(1);
+        } else if (g_adc_ch == 1) {
+            g_light  = val;
+            g_adc_ch = 2;
+            adc_start(2);
         } else {
-            g_light    = val;
+            g_temp     = val;
             g_adc_ch   = 0;
-            g_adc_ready = 1;        // signal main loop
-            PIE1bits.ADIE = 0;      // disable until next Timer0 tick
+            g_adc_ready = 1;
+            PIE1bits.ADIE = 0;
         }
     }
 
@@ -339,19 +348,16 @@ void __interrupt() ISR(void)
             RCSTA1bits.CREN = 0;
             RCSTA1bits.CREN = 1;
         }
-        uint8_t rx = RCREG1;        //reading RCREG clears RC1IF
-        if (rx == 'T' || rx == 't') g_uart_rx_flag = 1;
+        uint8_t rx = RCREG1;
+        g_uart_cmd     = rx;
+        g_uart_rx_flag = 1;
     }
 }
 
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
-void main(void)
-{
-    // OSC: external crystal selected by config bits ? no OSCCON needed
-    // (Proteus simulates the crystal directly via FOSC=HS config bit)
-
+void main(void){
     // ---- Port directions & analog/digital ----
     ANSELD  = 0x00; TRISD = 0x00; LATD = 0x00;  // RD0=pump, RD1=light
     ANSELB  = 0x00;
@@ -375,11 +381,9 @@ void main(void)
 
     // ---- Startup banner ----
     lcd_goto(0, 0); 
-    lcd_puts("Greenhouse Ctrl ");
-    lcd_goto(1, 0); 
-    lcd_puts("  4 MHz / XC8  ");
+    lcd_puts("Greenhouse Ctrl");
     uart_puts("Greenhouse Controller Ready\r\n");
-    uart_puts("Send 'T' to query pump runtime\r\n");
+    uart_puts("Commands: T S R H ?\r\n");
     __delay_ms(1500);
 
     // Kick off first ADC pair
@@ -395,39 +399,73 @@ void main(void)
     // ---- Main loop ----
     while (1){
         // New ADC readings available?
-        if (g_adc_ready)
-        {
+        if (g_adc_ready){
             g_adc_ready = 0;
 
-            // Snapshot atomically (disable IRQ briefly)
             INTCONbits.GIE = 0;
-            uint16_t moist = g_moisture;
-            uint16_t lux   = g_light;
+            uint16_t moist  = g_moisture;
+            uint16_t lux    = g_light;
+            uint16_t temp_r = g_temp;        // raw ADC
             INTCONbits.GIE = 1;
 
+            uint16_t temp_c = (uint32_t)temp_r * 500 / 1023;  // LM35: 10mV/°C
+
             state = sm_update(state, moist, lux);
-            lcd_update(moist, lux, state);
+            lcd_update(moist, lux, temp_c, state);
 
             // UART log every 2 seconds
-            if ((g_tick_sec - last_log) >= 2)
-            {
+            if ((g_tick_sec - last_log) >= 2){
                 last_log = g_tick_sec;
-                snprintf(buf, sizeof(buf),
-                         "moisture=%u,light=%u,state=%s\r\n",
-                         moist, lux, sname[state]);
+                snprintf(buf, sizeof(buf), "moisture=%u,light=%u,temp=%u,state=%s\r\n", moist, lux, temp_c, sname[state]);
                 uart_puts(buf);
             }
         }
 
         // 'T' command ? pump runtime
-        if (g_uart_rx_flag)
-        {
-            g_uart_rx_flag = 0;
-            INTCONbits.GIE = 0;
-            uint32_t rt = g_pump_runtime_s;
-            INTCONbits.GIE = 1;
-            snprintf(buf, sizeof(buf), "pump_runtime=%lu s\r\n", rt);
-            uart_puts(buf);
+        if (g_uart_rx_flag) {
+        g_uart_rx_flag = 0;
+
+        INTCONbits.GIE = 0;
+        uint8_t  cmd = g_uart_cmd;
+        uint32_t rt  = g_pump_runtime_s;
+        INTCONbits.GIE = 1;
+
+        switch (cmd) {
+            case 'T': case 't':
+                snprintf(buf, sizeof(buf), "pump_runtime=%lu s\r\n", rt);
+                uart_puts(buf);
+                break;
+
+            case 'S': case 's':
+                snprintf(buf, sizeof(buf),
+                         "moisture=%u,light=%u,temp=%u C,state=%s\r\n",
+                         g_moisture, g_light, g_temp, sname[state]);
+                uart_puts(buf);
+                break;
+
+            case 'R': case 'r':
+                INTCONbits.GIE = 0;
+                g_pump_runtime_s = 0;
+                INTCONbits.GIE = 1;
+                uart_puts("pump_runtime reset to 0\r\n");
+                break;
+
+            case 'H': case 'h':
+                snprintf(buf, sizeof(buf),
+                         "moisture ON<%u> OFF<%u> | light ON<%u> OFF<%u>\r\n",
+                         MOISTURE_ON_THRESH, MOISTURE_OFF_THRESH,
+                         LIGHT_ON_THRESH,    LIGHT_OFF_THRESH);
+                uart_puts(buf);
+                break;
+
+            case '?':
+                uart_puts("T=runtime S=status R=reset H=thresholds\r\n");
+                break;
+
+            default:
+                uart_puts("unknown cmd, send ? for help\r\n");
+                break;
+            }
         }
     }
 }
